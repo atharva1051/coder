@@ -3,9 +3,11 @@ package aibridgeproxyd
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
 	"crypto/tls"
 	"crypto/x509"
 	"encoding/base64"
+	"encoding/hex"
 	"encoding/pem"
 	"errors"
 	"io"
@@ -77,6 +79,8 @@ type Server struct {
 	// coderHTTPClient is used to validate Coder tokens against the Coder API
 	// for tunneled CONNECT requests.
 	coderHTTPClient *http.Client
+	// tokenCache caches validated tokens to avoid repeated API calls.
+	tokenCache *tokenCache
 }
 
 // requestContext holds metadata propagated through the proxy request/response chain.
@@ -97,6 +101,57 @@ type requestContext struct {
 	// Set in handleRequest for MITM'd requests.
 	// Sent to aibridged via custom header for cross-service correlation.
 	RequestID uuid.UUID
+}
+
+// tokenCache caches validated tokens to avoid repeated validation calls.
+// Tokens are hashed for security and cached with an expiry time.
+type tokenCache struct {
+	mu      sync.RWMutex
+	entries map[string]time.Time // SHA256(token) -> expiry time
+	ttl     time.Duration
+}
+
+// newTokenCache creates a new token cache with the specified TTL.
+func newTokenCache(ttl time.Duration) *tokenCache {
+	return &tokenCache{
+		entries: make(map[string]time.Time),
+		ttl:     ttl,
+	}
+}
+
+// isValid checks if a token is in the cache and not expired.
+func (c *tokenCache) isValid(tokenHash string) bool {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+
+	expiry, ok := c.entries[tokenHash]
+	if !ok {
+		return false
+	}
+
+	return time.Now().Before(expiry)
+}
+
+// add adds a token to the cache with the configured TTL.
+func (c *tokenCache) add(tokenHash string) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+
+	c.entries[tokenHash] = time.Now().Add(c.ttl)
+}
+
+// cleanup removes expired entries from the cache.
+// Should be called periodically in a background goroutine.
+func (c *tokenCache) cleanup() {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+
+	now := time.Now()
+	for hash, expiry := range c.entries {
+		if now.After(expiry) {
+			delete(c.entries, hash)
+		}
+	}
 }
 
 // Options configures the AI Bridge Proxy server.
@@ -136,6 +191,9 @@ type Options struct {
 	// Metrics is the prometheus metrics instance for recording proxy metrics.
 	// If nil, metrics will not be recorded.
 	Metrics *Metrics
+	// TokenCacheTTL is the duration for which validated tokens are cached.
+	// If zero, defaults to 5 minutes. Set to a negative value to disable caching.
+	TokenCacheTTL time.Duration
 }
 
 func New(ctx context.Context, logger slog.Logger, opts Options) (*Server, error) {
@@ -276,6 +334,29 @@ func New(ctx context.Context, logger slog.Logger, opts Options) (*Server, error)
 		Timeout: 10 * time.Second,
 	}
 
+	// Initialize token cache with configured TTL (default 5 minutes).
+	tokenCacheTTL := opts.TokenCacheTTL
+	if tokenCacheTTL == 0 {
+		tokenCacheTTL = 5 * time.Minute
+	}
+	var cache *tokenCache
+	if tokenCacheTTL > 0 {
+		cache = newTokenCache(tokenCacheTTL)
+		// Start background cleanup goroutine.
+		go func() {
+			ticker := time.NewTicker(tokenCacheTTL)
+			defer ticker.Stop()
+			for {
+				select {
+				case <-ctx.Done():
+					return
+				case <-ticker.C:
+					cache.cleanup()
+				}
+			}
+		}()
+	}
+
 	srv := &Server{
 		ctx:                      ctx,
 		logger:                   logger,
@@ -285,6 +366,7 @@ func New(ctx context.Context, logger slog.Logger, opts Options) (*Server, error)
 		caCert:                   certPEM,
 		metrics:                  opts.Metrics,
 		coderHTTPClient:          coderHTTPClient,
+		tokenCache:               cache,
 	}
 
 	// Reject CONNECT requests to non-standard ports.
@@ -676,13 +758,39 @@ func (s *Server) tunneledMiddleware(host string, ctx *goproxy.ProxyCtx) (*goprox
 }
 
 // validateCoderToken checks the token against the Coder API. Returns nil if valid.
+// Uses a cache to avoid repeated API calls for recently validated tokens.
 func (s *Server) validateCoderToken(ctx context.Context, token string) error {
+	// Hash the token for cache lookup (avoid storing raw tokens).
+	tokenHash := hashToken(token)
+
+	// Check cache first if enabled.
+	if s.tokenCache != nil && s.tokenCache.isValid(tokenHash) {
+		return nil
+	}
+
+	// Validate against Coder API.
 	client := codersdk.New(s.coderAccessURL,
 		codersdk.WithSessionToken(token),
 		codersdk.WithHTTPClient(s.coderHTTPClient),
 	)
 	_, err := client.User(ctx, codersdk.Me)
-	return err
+	if err != nil {
+		return err
+	}
+
+	// Cache successful validation.
+	if s.tokenCache != nil {
+		s.tokenCache.add(tokenHash)
+	}
+
+	return nil
+}
+
+// hashToken creates a SHA256 hash of the token for cache keys.
+// This avoids storing raw tokens in memory.
+func hashToken(token string) string {
+	hash := sha256.Sum256([]byte(token))
+	return hex.EncodeToString(hash[:])
 }
 
 // handleRequest intercepts HTTP requests after MITM decryption.

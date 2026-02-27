@@ -117,6 +117,7 @@ type testProxyConfig struct {
 	upstreamProxy            string
 	upstreamProxyCA          string
 	metrics                  *aibridgeproxyd.Metrics
+	tokenCacheTTL            time.Duration
 }
 
 type testProxyOption func(*testProxyConfig)
@@ -169,6 +170,12 @@ func withMetrics(metrics *aibridgeproxyd.Metrics) testProxyOption {
 	}
 }
 
+func withTokenCacheTTL(ttl time.Duration) testProxyOption {
+	return func(cfg *testProxyConfig) {
+		cfg.tokenCacheTTL = ttl
+	}
+}
+
 // newTestProxy creates a new AI Bridge Proxy server for testing.
 // It uses the shared test CA and registers cleanup automatically.
 // It waits for the proxy server to be ready before returning.
@@ -201,6 +208,7 @@ func newTestProxy(t *testing.T, opts ...testProxyOption) *aibridgeproxyd.Server 
 		UpstreamProxy:            cfg.upstreamProxy,
 		UpstreamProxyCA:          cfg.upstreamProxyCA,
 		Metrics:                  cfg.metrics,
+		TokenCacheTTL:            cfg.tokenCacheTTL,
 	}
 	if cfg.certStore != nil {
 		aibridgeOpts.CertStore = cfg.certStore
@@ -1384,6 +1392,103 @@ func TestProxy_Tunneled(t *testing.T) {
 			}
 		})
 	}
+}
+
+// TestProxy_TokenCaching verifies that validated tokens are cached to reduce
+// API calls to the Coder server.
+func TestProxy_TokenCaching(t *testing.T) {
+	t.Parallel()
+
+	// Track number of validation API calls.
+	var validationCalls int
+	var mu sync.Mutex
+
+	// Create a mock Coder server that counts validation calls.
+	coderServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/api/v2/users/me" && r.Method == http.MethodGet {
+			mu.Lock()
+			validationCalls++
+			mu.Unlock()
+
+			token := r.Header.Get(codersdk.SessionTokenHeader)
+			if token == "test-token" {
+				w.Header().Set("Content-Type", "application/json")
+				w.WriteHeader(http.StatusOK)
+				_, _ = w.Write([]byte(minimalUserJSON))
+				return
+			}
+			w.WriteHeader(http.StatusUnauthorized)
+			return
+		}
+		w.WriteHeader(http.StatusNotFound)
+	}))
+	t.Cleanup(func() { coderServer.Close() })
+
+	tunneledServer, tunneledURL := newTargetServer(t, func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte("hello from tunneled"))
+	})
+
+	// Create proxy with short cache TTL for testing.
+	srv := newTestProxy(t,
+		withCoderAccessURL(coderServer.URL),
+		withAllowedPorts(tunneledURL.Port()),
+		withDomainAllowlist(aibridgeproxyd.HostAnthropic), // Tunnel to tunneledServer
+		withTokenCacheTTL(100*time.Millisecond),
+	)
+
+	targetURL, err := url.JoinPath(tunneledURL.String(), "/test")
+	require.NoError(t, err)
+
+	certPool := x509.NewCertPool()
+	certPool.AddCert(tunneledServer.Certificate())
+
+	client := newProxyClient(t, srv, makeProxyAuthHeader("test-token"), certPool)
+
+	// First request - should validate token.
+	req1, err := http.NewRequestWithContext(t.Context(), http.MethodGet, targetURL, nil)
+	require.NoError(t, err)
+
+	resp1, err := client.Do(req1)
+	require.NoError(t, err)
+	defer resp1.Body.Close()
+	require.Equal(t, http.StatusOK, resp1.StatusCode)
+
+	mu.Lock()
+	firstCallCount := validationCalls
+	mu.Unlock()
+	require.Equal(t, 1, firstCallCount, "first request should validate token")
+
+	// Second request immediately after - should use cache.
+	req2, err := http.NewRequestWithContext(t.Context(), http.MethodGet, targetURL, nil)
+	require.NoError(t, err)
+
+	resp2, err := client.Do(req2)
+	require.NoError(t, err)
+	defer resp2.Body.Close()
+	require.Equal(t, http.StatusOK, resp2.StatusCode)
+
+	mu.Lock()
+	secondCallCount := validationCalls
+	mu.Unlock()
+	require.Equal(t, 1, secondCallCount, "second request should use cached token")
+
+	// Wait for cache to expire.
+	time.Sleep(150 * time.Millisecond)
+
+	// Third request after expiry - should validate again.
+	req3, err := http.NewRequestWithContext(t.Context(), http.MethodGet, targetURL, nil)
+	require.NoError(t, err)
+
+	resp3, err := client.Do(req3)
+	require.NoError(t, err)
+	defer resp3.Body.Close()
+	require.Equal(t, http.StatusOK, resp3.StatusCode)
+
+	mu.Lock()
+	thirdCallCount := validationCalls
+	mu.Unlock()
+	require.Equal(t, 2, thirdCallCount, "third request after expiry should validate token again")
 }
 
 // TestServeCACert validates that a configured certificate file can be served correctly by the API.
